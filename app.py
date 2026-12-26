@@ -1,6 +1,7 @@
 import os
 import datetime
 import hmac
+import requests
 
 import pandas as pd
 import streamlit as st
@@ -60,22 +61,120 @@ def get_db():
     return firestore.client()
 
 
+FB_KEY = _secret("firebase_web_api_key")
+ALLOWED_DOMAINS = [d.lower() for d in (_secret("authority_domains") or [])]
+
+
+def _fb(endpoint, payload):
+    r = requests.post(
+        f"https://identitytoolkit.googleapis.com/v1/accounts:{endpoint}?key={FB_KEY}",
+        json=payload,
+        timeout=20,
+    )
+    data = r.json()
+    if r.status_code != 200:
+        raise ValueError(data.get("error", {}).get("message", "UNKNOWN_ERROR"))
+    return data
+
+
+def _domain_ok(email):
+    dom = email.lower().rsplit("@", 1)[-1]
+    return any(dom == d or dom.endswith("." + d) for d in ALLOWED_DOMAINS)
+
+
+def _officer_signup(name, email, dept, district, pw):
+    d = _fb("signUp", {"email": email, "password": pw, "returnSecureToken": True})
+    _fb("sendOobCode", {"requestType": "VERIFY_EMAIL", "idToken": d["idToken"]})
+    status = "approved" if _domain_ok(email) else "pending"
+    get_db().collection("authorities").document(d["localId"]).set(
+        {
+            "name": name,
+            "email": email.lower(),
+            "department": dept,
+            "district": district,
+            "status": status,
+            "createdAt": firestore.SERVER_TIMESTAMP,
+        }
+    )
+    return status
+
+
+def _officer_login(email, pw):
+    d = _fb("signInWithPassword", {"email": email, "password": pw, "returnSecureToken": True})
+    info = _fb("lookup", {"idToken": d["idToken"]})["users"][0]
+    if not info.get("emailVerified"):
+        return None, "Please verify your email first. A link was sent to your inbox."
+    doc = get_db().collection("authorities").document(d["localId"]).get()
+    if not doc.exists:
+        return None, "This account is not registered as an authority officer. Please sign up first."
+    o = doc.to_dict() or {}
+    if o.get("status") != "approved":
+        return None, "Your account is waiting for approval."
+    return o, None
+
+
 def login_gate():
-    users = _secret("authority_users")
-    if users is None:
-        return  # no login set up (running on this laptop)
     if st.session_state.get("auth_user"):
         return
+    if FB_KEY is None:
+        # old shared login, used only when no Firebase key is set
+        users = _secret("authority_users")
+        if users is None:
+            return
+        st.title("AI Guardian Pakistan")
+        st.subheader("Authority login")
+        u = st.text_input("Username")
+        p = st.text_input("Password", type="password")
+        if st.button("Log in", type="primary"):
+            if u in users and hmac.compare_digest(str(users[u]), p):
+                st.session_state["auth_user"] = u
+                st.rerun()
+            else:
+                st.error("Wrong username or password.")
+        st.stop()
     st.title("AI Guardian Pakistan")
-    st.subheader("Authority login")
-    u = st.text_input("Username")
-    p = st.text_input("Password", type="password")
-    if st.button("Log in", type="primary"):
-        if u in users and hmac.compare_digest(str(users[u]), p):
-            st.session_state["auth_user"] = u
-            st.rerun()
-        else:
-            st.error("Wrong username or password.")
+    st.caption("Authority portal. For government officers only.")
+    t_in, t_up = st.tabs(["Log in", "Sign up"])
+    with t_in:
+        e = st.text_input("Email", key="li_email")
+        p = st.text_input("Password", type="password", key="li_pw")
+        if st.button("Log in", type="primary", key="li_btn"):
+            try:
+                o, err = _officer_login(e.strip(), p)
+            except ValueError:
+                o, err = None, "Wrong email or password."
+            if err:
+                st.error(err)
+            else:
+                st.session_state["auth_user"] = o["email"]
+                st.session_state["auth_info"] = o
+                st.rerun()
+    with t_up:
+        n = st.text_input("Full name", key="su_name")
+        e2 = st.text_input("Official email", key="su_email")
+        dept = st.selectbox(
+            "Department",
+            ["TMA Sanitation", "TMA / Communication & Works", "TMA Street Lighting",
+             "WASA / Public Health Engineering", "District Disaster Management", "Other"],
+            key="su_dept",
+        )
+        dist = st.text_input("District", key="su_dist")
+        p2 = st.text_input("Password (6 or more characters)", type="password", key="su_pw")
+        if st.button("Create account", type="primary", key="su_btn"):
+            if not (n.strip() and e2.strip() and dist.strip() and p2):
+                st.error("Please fill every field.")
+            else:
+                try:
+                    s = _officer_signup(n.strip(), e2.strip(), dept, dist.strip(), p2)
+                    if s == "approved":
+                        st.success("Account created. Open the link we emailed you to verify your email, then log in.")
+                    else:
+                        st.success("Account created. Verify your email. An admin will approve your account.")
+                except ValueError as ex:
+                    if "EMAIL_EXISTS" in str(ex):
+                        st.error("This email already has an account. Use a different email.")
+                    else:
+                        st.error(f"Could not sign up: {ex}")
     st.stop()
 
 
